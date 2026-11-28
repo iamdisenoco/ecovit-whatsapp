@@ -29,6 +29,11 @@ vi.mock('@/lib/auth/account', async () => {
 });
 
 vi.mock('@/lib/flows/admin-client', () => ({ supabaseAdmin: () => ({}) }));
+// El cliente con tope de Storage lee la URL y la llave del entorno; en CI no
+// están, y la prueba no debe depender de que estén.
+vi.mock('@/lib/whatsapp/webhook/cliente-servicio', () => ({
+  clienteServicioHistorial: () => ({}),
+}));
 
 vi.mock('@/lib/whatsapp/proveedor/historial', async (importar) => ({
   ...(await importar<typeof import('@/lib/whatsapp/proveedor/historial')>()),

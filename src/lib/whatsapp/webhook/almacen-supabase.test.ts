@@ -40,7 +40,7 @@ function doble(
         ll.filtros.push([`${m}:${c}`, v]);
         return b;
       };
-      for (const m of ['eq', 'is', 'in', 'gte', 'gt', 'lt']) b[m] = filtro(m);
+      for (const m of ['eq', 'is', 'in', 'gte', 'gt', 'lt', 'neq', 'or']) b[m] = filtro(m);
       b.select = (c?: string) => {
         ll.columnas = c;
         return b;
@@ -59,6 +59,10 @@ function doble(
         return b;
       };
       b.single = async () => ({ data: { id: 'nueva' }, error: null });
+      b.delete = () => {
+        ll.metodo = 'delete';
+        return b;
+      };
       b.update = (row: unknown) => {
         ll.metodo = 'update';
         ll.args = row;
@@ -116,6 +120,23 @@ describe('AlmacenSupabase con la 0115', () => {
     expect(cerrado.filtros).toContainEqual([
       'lt:closed_at',
       '2026-06-09T00:00:00.000Z',
+    ]);
+  });
+
+  it('borrarMensajesSinContenido filtra por chat, wamid Y el texto exacto', async () => {
+    const { db, llamadas } = doble({ messages: [{ id: 'm1' }] });
+    const n = await new AlmacenSupabase(db).borrarMensajesSinContenido(
+      'c',
+      ['w1'],
+      '[Unsupported message]'
+    );
+    expect(n).toBe(1);
+    const borrar = llamadas.find((l) => l.metodo === 'delete')!;
+    expect(borrar.tabla).toBe('messages');
+    expect(borrar.filtros).toEqual([
+      ['eq:conversation_id', 'c'],
+      ['in:message_id', ['w1']],
+      ['eq:content_text', '[Unsupported message]'],
     ]);
   });
 

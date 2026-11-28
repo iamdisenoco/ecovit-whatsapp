@@ -12,7 +12,7 @@
 
 import { extensionForMime } from '@/lib/media/filename';
 import { normalizeMimeType } from '../mirror-inbound-media';
-import type { ProveedorWhatsApp } from '../proveedor/tipos';
+import type { ArchivoBajado, ProveedorWhatsApp } from '../proveedor/tipos';
 import type { AlmacenWhatsApp } from './almacen';
 import { ADJUNTO_SIN_DESCARGAR, type TrabajoAdjunto } from './procesar';
 
@@ -46,6 +46,75 @@ export function rutaDesdeUrlInterna(url: string): string | null {
   return partes.join('/');
 }
 
+/**
+ * Los tipos que admite el bucket `chat-media` (`allowed_mime_types`, migración
+ * 0110 de ecovit-comercial). Storage rechaza cualquier otro: un archivo así no
+ * se baja ni se reintenta. Si la migración cambia la lista, cambia aquí.
+ */
+export const TIPOS_BUCKET_ADJUNTOS: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'video/mp4',
+  'video/3gpp',
+  'video/3gp',
+  'video/quicktime',
+  'application/pdf',
+  'application/vnd.ms-powerpoint',
+  'application/msword',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/plain',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/aac',
+  'audio/mp4',
+  'audio/amr',
+  'audio/opus',
+]);
+
+/** ¿El bucket acepta este tipo? `null` (no se sabe) no se descarta aquí. */
+export function tipoAdmitido(mime: string | null | undefined): boolean {
+  const base = normalizeMimeType(mime);
+  return base !== null && TIPOS_BUCKET_ADJUNTOS.has(base);
+}
+
+export type ResultadoGuardar =
+  | { estado: 'guardado'; url: string }
+  /** Sin tipo o con uno que el bucket no acepta: no cambia al reintentar. */
+  | { estado: 'tipo_no_admitido' }
+  /** Storage falló: puede servir otro día. */
+  | { estado: 'fallo' };
+
+/**
+ * Guarda en el bucket un archivo ya bajado, en la ruta de siempre. Devuelve la
+ * `media_url` interna, o `null` si no tiene un tipo usable o Storage falló. La
+ * usan el webhook y el importador del historial: la misma ruta para los dos.
+ */
+export async function guardarArchivoAdjunto(
+  almacen: AlmacenWhatsApp,
+  destino: { accountId: string; wamid: string; indice: number },
+  archivo: ArchivoBajado,
+  mimeDeclarado: string | null
+): Promise<ResultadoGuardar> {
+  const mime = normalizeMimeType(archivo.mime ?? mimeDeclarado);
+  if (!mime || !TIPOS_BUCKET_ADJUNTOS.has(mime))
+    return { estado: 'tipo_no_admitido' };
+  const ruta = rutaAdjunto(
+    destino.accountId,
+    destino.wamid,
+    destino.indice,
+    mime
+  );
+  const ok = await almacen.guardarAdjunto(ruta, archivo.bytes, mime);
+  return ok
+    ? { estado: 'guardado', url: urlInternaAdjunto(ruta) }
+    : { estado: 'fallo' };
+}
+
 export async function guardarAdjuntoEntrante(
   proveedor: ProveedorWhatsApp,
   almacen: AlmacenWhatsApp,
@@ -60,25 +129,28 @@ export async function guardarAdjuntoEntrante(
       err instanceof Error ? err.message : err
     );
   }
-  const mime = normalizeMimeType(archivo?.mime ?? trabajo.adjunto.mime);
-  if (!archivo || !mime) {
+  const guardado = archivo
+    ? await guardarArchivoAdjunto(
+        almacen,
+        {
+          accountId: trabajo.accountId,
+          wamid: trabajo.wamid,
+          indice: trabajo.adjunto.indice,
+        },
+        archivo,
+        trabajo.adjunto.mime
+      )
+    : null;
+  if (guardado?.estado !== 'guardado') {
     console.warn(
       `[webhook] adjunto de ${trabajo.wamid} recibido, sin descargar`
     );
     return 'sin_descargar';
   }
-  const ruta = rutaAdjunto(
-    trabajo.accountId,
-    trabajo.wamid,
-    trabajo.adjunto.indice,
-    mime
-  );
-  const ok = await almacen.guardarAdjunto(ruta, archivo.bytes, mime);
-  if (!ok) return 'sin_descargar';
   // Si el mensaje no traía texto, se quita el aviso de «sin descargar».
   await almacen.actualizarAdjunto(
     trabajo.mensajeId,
-    urlInternaAdjunto(ruta),
+    guardado.url,
     trabajo.textoOriginal ?? null
   );
   return 'guardado';

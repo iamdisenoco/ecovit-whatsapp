@@ -14,18 +14,22 @@ import type {
   IdentidadRemitente,
   ReferenciaConversacion,
 } from '../proveedor/tipos';
+import { igualesAlChat } from './almacen';
 import type {
   AlmacenWhatsApp,
+  ChatRecalculado,
   Conciliacion,
   ConversacionFila,
   EstadoEntrante,
   EstadoEvento,
   Inquilino,
+  MensajeGuardado,
   MensajeNuevo,
   OpcionesConversacionNueva,
   ResumenHistoria,
 } from './almacen';
 import { nombreParaCompletar } from './contactos-supabase';
+import { resumen } from './procesar';
 import { phonesMatch } from '../phone-utils';
 
 /** La ventana de conciliación de la base (`almacen-supabase.ts`). */
@@ -69,6 +73,8 @@ export class AlmacenMemoria implements AlmacenWhatsApp {
   flujosPausados: string[] = [];
   cuentaDesconectada = false;
   archivos = new Map<string, { bytes: Uint8Array; mime: string }>();
+  /** Para simular que anotar el adjunto en el mensaje falla. */
+  fallarActualizarAdjunto = false;
   /** Para simular una base caída: el siguiente insert lanza. */
   fallarSiguienteInsert = false;
 
@@ -288,6 +294,105 @@ export class AlmacenMemoria implements AlmacenWhatsApp {
     return n;
   }
 
+  /** Para simular algo colgado del chat (una nota, un flujo): no se borra. */
+  chatsConAlgoColgado = new Set<string>();
+
+  async mensajesPorWamid(
+    conversacionId: string,
+    wamids: string[]
+  ): Promise<MensajeGuardado[]> {
+    return this.mensajes
+      .filter(
+        (m) =>
+          m.conversation_id === conversacionId && wamids.includes(m.message_id)
+      )
+      .map((m) => ({
+        id: m.id,
+        message_id: m.message_id,
+        media_url: m.media_url,
+        content_text: m.content_text,
+      }));
+  }
+
+  async borrarMensajesSinContenido(
+    conversacionId: string,
+    wamids: string[],
+    texto: string
+  ) {
+    const antes = this.mensajes.length;
+    this.mensajes = this.mensajes.filter(
+      (m) =>
+        !(
+          m.conversation_id === conversacionId &&
+          wamids.includes(m.message_id) &&
+          m.content_text === texto
+        )
+    );
+    return antes - this.mensajes.length;
+  }
+
+  async recalcularChat(
+    conversacionId: string,
+    historiaAntesDe: string
+  ): Promise<ChatRecalculado> {
+    const c = this.conversacion(conversacionId);
+    const t = (x: string) => Date.parse(x);
+    const propios = this.mensajes
+      .filter((m) => m.conversation_id === conversacionId)
+      .sort((a, b) => t(a.created_at) - t(b.created_at));
+    const deHistoria =
+      !!c.created_at && t(c.created_at) < t(historiaAntesDe);
+    if (propios.length === 0) {
+      if (
+        deHistoria &&
+        c.status === 'closed' &&
+        !c.assigned_agent_id &&
+        !c.ai_autoreply_disabled &&
+        !c.ai_handoff_summary &&
+        !this.chatsConAlgoColgado.has(conversacionId)
+      ) {
+        this.conversaciones = this.conversaciones.filter(
+          (x) => x.id !== conversacionId
+        );
+        return 'borrado';
+      }
+      const vacio = {
+        last_message_text: null,
+        last_message_at: c.created_at ?? null,
+        first_inbound_at: null,
+        last_inbound_at: null,
+        last_reply_at: null,
+      };
+      if (igualesAlChat(c, vacio)) return 'sin_cambios';
+      Object.assign(c, vacio);
+      return 'vacio';
+    }
+    const primero = propios[0];
+    const ultimo = propios[propios.length - 1];
+    const entrantes = propios.filter((m) => m.sender_type === 'customer');
+    const respuestas = propios.filter(
+      (m) => m.sender_type === 'agent' && m.status !== 'failed'
+    );
+    const nuevo = {
+      last_message_text: resumen(ultimo.content_text, ultimo.content_type),
+      last_message_at: ultimo.created_at,
+      first_inbound_at: entrantes[0]?.created_at ?? null,
+      last_inbound_at: entrantes[entrantes.length - 1]?.created_at ?? null,
+      last_reply_at: respuestas[respuestas.length - 1]?.created_at ?? null,
+      created_at: deHistoria ? primero.created_at : (c.created_at ?? null),
+      closed_at:
+        deHistoria &&
+        c.status === 'closed' &&
+        c.closed_at &&
+        t(c.closed_at) < t(historiaAntesDe)
+          ? ultimo.created_at
+          : (c.closed_at ?? null),
+    };
+    if (igualesAlChat(c, nuevo)) return 'sin_cambios';
+    Object.assign(c, nuevo);
+    return 'recalculado';
+  }
+
   async buscarMensajePorWamid(conversacionId: string, wamid: string) {
     return (
       this.mensajes.find(
@@ -428,9 +533,11 @@ export class AlmacenMemoria implements AlmacenWhatsApp {
     mediaUrl: string | null,
     texto?: string | null
   ) {
+    if (this.fallarActualizarAdjunto) return false;
     const m = this.mensajes.find((x) => x.id === mensajeId);
-    if (!m) return;
+    if (!m) return false;
     m.media_url = mediaUrl;
     if (texto !== undefined) m.content_text = texto;
+    return true;
   }
 }
